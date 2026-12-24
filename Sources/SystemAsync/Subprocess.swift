@@ -76,11 +76,12 @@ extension Subprocess {
         let writable: (stdout: FileDescriptor, stderr: FileDescriptor)
 
         (readEnd: readable.stdout, writable.stdout) = try FileDescriptor.pipe()
-        (readEnd: readable.stderr, writable.stderr) = try FileDescriptor.pipe()
-
-        defer {
+        do {
+            (readEnd: readable.stderr, writable.stderr) = try FileDescriptor.pipe()
+        } catch let error {
             try? readable.stdout.close()
-            try? readable.stderr.close()
+            try? writable.stdout.close()
+            throw error
         }
 
         let process: SystemProcess
@@ -91,10 +92,29 @@ extension Subprocess {
                 try? writable.stderr.close()
             }
             process = try command((), writable.stdout, writable.stderr)
+        } catch let error {
+            try? readable.stdout.close()
+            try? readable.stderr.close()
+            throw error
         }
 
-        async let stdout: F1 = stdout(readable.stdout.read(buffering: bufferSize))
-        async let stderr: F2 = stderr(readable.stderr.read(buffering: bufferSize))
+        // The streams own the read ends, and close them once Dispatch stops watching them.
+        // Closing them here, when the streams finish, could close a descriptor Dispatch is still
+        // watching.
+        let streams: (
+            stdout: AsyncThrowingStream<[UInt8], any Error>,
+            stderr: AsyncThrowingStream<[UInt8], any Error>
+        )
+        do {
+            streams.stdout = try readable.stdout.read(buffering: bufferSize)
+        } catch let error {
+            try? readable.stderr.close()
+            throw error
+        }
+        streams.stderr = try readable.stderr.read(buffering: bufferSize)
+
+        async let stdout: F1 = stdout(streams.stdout)
+        async let stderr: F2 = stderr(streams.stderr)
 
         let complete: (stdout: F1, stderr: F2) = (try await stdout, try await stderr)
         // now that the pipes have hit EOF (which happens when the child closes them
